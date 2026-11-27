@@ -105,132 +105,157 @@ export function testTurnServers(iceServers) {
   });
 }
 
-// Public High-Capacity WebSocket MQTT Brokers (ordered by reliability & unblocked DNS)
-const BROKER_SERVERS = [
-  { host: 'test.mosquitto.org', port: 8081, path: '' },
-  { host: 'mqtt.eclipseprojects.io', port: 443, path: '/mqtt' },
-  { host: 'broker.emqx.io', port: 8084, path: '/mqtt' }
-];
+const SIGNALING_BASE_URL = 'https://ntfy.sh';
+const MAX_DIRECT_MSG_LEN = 2600;
 
 /**
- * Lightweight resilient MQTT client wrapper over Paho MQTT
+ * Universal HTTPS (Port 443) Signaling using EventSource (SSE) + fetch POST over ntfy.sh.
+ * Avoids non-standard WebSocket ports (8081/8084) often blocked on 4G/5G mobile carriers and DNS sinkholes.
  */
-class MqttSignaling {
+class NtfySignaling {
   constructor(clientId) {
     this.clientId = clientId || 'cs_' + Math.random().toString(36).substring(2, 9);
-    this.client = null;
+    this.sources = new Map();
+    this.handlers = [];
+    this.seenIds = new Set();
+    this.chunkBuffers = new Map();
+    this.sendQueue = Promise.resolve();
     this.isConnected = false;
-    this.subscriptions = new Set();
-    this.handlers = []; // Array of (topic, data) => void
+  }
+
+  _safeTopic(topic) {
+    return String(topic || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
   }
 
   async connect() {
-    let lastError = null;
-
-    for (const broker of BROKER_SERVERS) {
-      try {
-        await this._attemptBroker(broker);
-        console.log(`[MqttSignaling] Connected to broker: ${broker.host}:${broker.port}`);
-        return;
-      } catch (err) {
-        console.warn(`[MqttSignaling] Failed to connect to ${broker.host}:${broker.port}:`, err);
-        lastError = err;
-      }
+    if (typeof EventSource === 'undefined') {
+      throw new Error('Browser does not support Server-Sent Events (EventSource).');
     }
-
-    throw lastError || new Error('Unable to connect to any signaling broker.');
-  }
-
-  _attemptBroker(broker) {
-    return new Promise((resolve, reject) => {
-      try {
-        const PahoClass = window.Paho;
-        if (!PahoClass || !PahoClass.MQTT) {
-          throw new Error('MQTT library (Paho) is not loaded.');
-        }
-
-        const client = new PahoClass.MQTT.Client(
-          broker.host,
-          Number(broker.port),
-          broker.path || '',
-          this.clientId
-        );
-
-        let timeoutTimer = setTimeout(() => {
-          try { client.disconnect(); } catch (e) {}
-          reject(new Error(`Connection to broker ${broker.host} timed out.`));
-        }, 5000);
-
-        client.onConnectionLost = (resp) => {
-          this.isConnected = false;
-          if (resp && resp.errorCode !== 0) {
-            console.warn('[MqttSignaling] Connection lost:', resp.errorMessage);
-          }
-        };
-
-        client.onMessageArrived = (message) => {
-          try {
-            const data = JSON.parse(message.payloadString);
-            this.handlers.forEach((h) => {
-              try { h(message.destinationName, data); } catch (e) { console.error('[Handler Error]', e); }
-            });
-          } catch (err) {
-            console.warn('[MqttSignaling] Non-JSON message on', message.destinationName, message.payloadString);
-          }
-        };
-
-        client.connect({
-          useSSL: true,
-          cleanSession: true,
-          keepAliveInterval: 30,
-          timeout: 4,
-          onSuccess: () => {
-            clearTimeout(timeoutTimer);
-            this.client = client;
-            this.isConnected = true;
-            resolve();
-          },
-          onFailure: (err) => {
-            clearTimeout(timeoutTimer);
-            reject(err);
-          }
-        });
-      } catch (err) {
-        reject(err);
-      }
-    });
+    this.isConnected = true;
+    console.log('[NtfySignaling] Ready over HTTPS port 443');
   }
 
   subscribe(topic) {
+    const safe = this._safeTopic(topic);
     return new Promise((resolve, reject) => {
-      if (!this.isConnected || !this.client) {
-        return reject(new Error('Signaling client not connected.'));
-      }
-      this.client.subscribe(topic, {
-        qos: 0,
-        onSuccess: () => {
-          this.subscriptions.add(topic);
+      if (this.sources.has(safe)) return resolve();
+
+      const url = `${SIGNALING_BASE_URL}/${encodeURIComponent(safe)}/sse`;
+      const es = new EventSource(url);
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { es.close(); } catch (e) {}
+        reject(new Error('HTTPS signaling channel timed out (port 443 unreachable).'));
+      }, 8000);
+
+      es.onopen = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          this.sources.set(safe, es);
+          console.log(`[NtfySignaling] Subscribed on HTTPS 443: ${safe}`);
           resolve();
-        },
-        onFailure: (err) => reject(err)
-      });
+        }
+      };
+
+      es.onerror = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          try { es.close(); } catch (e) {}
+          reject(new Error('Unable to open HTTPS 443 signaling stream (blocked or offline).'));
+        }
+      };
+
+      es.onmessage = (event) => {
+        try {
+          const envelope = JSON.parse(event.data);
+          if (!envelope || envelope.event !== 'message' || !envelope.message) return;
+
+          if (envelope.id) {
+            if (this.seenIds.has(envelope.id)) return;
+            this.seenIds.add(envelope.id);
+            if (this.seenIds.size > 400) {
+              const first = this.seenIds.values().next().value;
+              this.seenIds.delete(first);
+            }
+          }
+
+          const parsed = JSON.parse(envelope.message);
+          if (parsed && parsed.__csChunk) {
+            this._handleChunk(safe, parsed);
+          } else {
+            this._dispatch(topic, parsed);
+          }
+        } catch (err) {
+          // Ignore keepalive or malformed frames
+        }
+      };
+    });
+  }
+
+  _handleChunk(topic, chunk) {
+    const { __csChunk: id, i, n, d } = chunk;
+    if (!this.chunkBuffers.has(id)) {
+      this.chunkBuffers.set(id, { parts: new Array(n), count: 0 });
+    }
+    const entry = this.chunkBuffers.get(id);
+    if (entry.parts[i] === undefined) {
+      entry.parts[i] = d;
+      entry.count++;
+    }
+    if (entry.count === n) {
+      this.chunkBuffers.delete(id);
+      try {
+        const full = JSON.parse(entry.parts.join(''));
+        this._dispatch(topic, full);
+      } catch (e) {
+        console.warn('[NtfySignaling] Chunk reassembly parse error:', e);
+      }
+    }
+  }
+
+  _dispatch(topic, data) {
+    this.handlers.forEach((h) => {
+      try { h(topic, data); } catch (e) { console.error('[Signaling Handler Error]', e); }
     });
   }
 
   send(topic, payload) {
-    if (!this.isConnected || !this.client) {
-      console.warn('[MqttSignaling] Cannot send, not connected:', topic);
-      return;
+    if (!this.isConnected) return;
+    const safe = this._safeTopic(topic);
+    const jsonStr = typeof payload === 'string' ? payload : JSON.stringify(payload);
+
+    this.sendQueue = this.sendQueue.then(async () => {
+      if (jsonStr.length <= MAX_DIRECT_MSG_LEN) {
+        await this._postMessage(safe, jsonStr);
+      } else {
+        const chunkId = Math.random().toString(36).substring(2, 10);
+        const total = Math.ceil(jsonStr.length / MAX_DIRECT_MSG_LEN);
+        for (let i = 0; i < total; i++) {
+          const piece = jsonStr.slice(i * MAX_DIRECT_MSG_LEN, (i + 1) * MAX_DIRECT_MSG_LEN);
+          await this._postMessage(safe, JSON.stringify({ __csChunk: chunkId, i, n: total, d: piece }));
+        }
+      }
+    }).catch((err) => {
+      console.warn('[NtfySignaling Send Error]', safe, err);
+    });
+  }
+
+  async _postMessage(safeTopic, body, attempt = 0) {
+    const resp = await fetch(`${SIGNALING_BASE_URL}/${encodeURIComponent(safeTopic)}`, {
+      method: 'POST',
+      body
+    });
+    if (resp.status === 429 && attempt < 2) {
+      await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+      return this._postMessage(safeTopic, body, attempt + 1);
     }
-    try {
-      const PahoClass = window.Paho;
-      const jsonStr = typeof payload === 'string' ? payload : JSON.stringify(payload);
-      const msg = new PahoClass.MQTT.Message(jsonStr);
-      msg.destinationName = topic;
-      msg.qos = 0;
-      this.client.send(msg);
-    } catch (err) {
-      console.error('[MqttSignaling Send Error]', topic, err);
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
     }
   }
 
@@ -241,12 +266,11 @@ class MqttSignaling {
   disconnect() {
     this.isConnected = false;
     this.handlers = [];
-    if (this.client) {
-      try {
-        this.client.disconnect();
-      } catch (e) {}
-      this.client = null;
-    }
+    this.sources.forEach((es) => {
+      try { es.close(); } catch (e) {}
+    });
+    this.sources.clear();
+    this.chunkBuffers.clear();
   }
 }
 
@@ -291,10 +315,19 @@ export class SyncEngine {
     this.hostConn = null; // Wrapper with .send() and .open
     this.remoteMediaStream = null;
     this.clientPendingCandidates = [];
+    this.candidateBatches = new Map();
   }
 
   cleanRoomId(id) {
     return String(id || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  }
+
+  hostTopic() {
+    return `cs2_${this.roomId}_h`;
+  }
+
+  clientTopic(clientId) {
+    return `cs2_${this.roomId}_${clientId}`;
   }
 
   getRandomColor() {
@@ -308,7 +341,7 @@ export class SyncEngine {
   async addCandidateSafe(pc, rawCandidate, logPrefix) {
     try {
       const candObj = typeof rawCandidate === 'string' ? JSON.parse(rawCandidate) : rawCandidate;
-      if (!candObj || !candObj.candidate) return; // Skip end-of-candidates empty string cleanly
+      if (!candObj || !candObj.candidate) return;
 
       await pc.addIceCandidate(new RTCIceCandidate(candObj));
       console.log(`${logPrefix} Added remote ICE candidate:`, candObj.candidate);
@@ -327,25 +360,48 @@ export class SyncEngine {
   }
 
   /**
-   * Emits a gathered ICE candidate to signaling, plus a 127.0.0.1 loopback fallback for same-PC `.local` mDNS.
+   * Batches gathered ICE candidates briefly (100ms) to minimize HTTP signaling calls on 443,
+   * while adding a 127.0.0.1 loopback variant when `.local` mDNS is present.
    */
-  emitIceCandidate(topic, extraPayload, event, logPrefix) {
+  emitIceCandidate(topic, extraPayload, event, logPrefix, onTypeSeen = null) {
     if (!event.candidate || !event.candidate.candidate) {
       console.log(`${logPrefix} ICE gathering complete`);
+      this.flushCandidateBatch(topic, extraPayload);
       return;
     }
     if (!this.signaling) return;
 
     console.log(`${logPrefix} Gathered ICE candidate:`, event.candidate.candidate);
-    const candJson = event.candidate.toJSON ? event.candidate.toJSON() : event.candidate;
-    this.signaling.send(topic, Object.assign({ type: 'CANDIDATE', candidate: candJson }, extraPayload));
+    if (onTypeSeen) onTypeSeen(event.candidate.candidate);
 
+    const candJson = event.candidate.toJSON ? event.candidate.toJSON() : event.candidate;
+    const list = [candJson];
     if (candJson.candidate.includes('.local')) {
-      const loopCand = Object.assign({}, candJson, {
+      list.push(Object.assign({}, candJson, {
         candidate: candJson.candidate.replace(/[a-f0-9-]+\.local/, '127.0.0.1')
-      });
-      this.signaling.send(topic, Object.assign({ type: 'CANDIDATE', candidate: loopCand }, extraPayload));
+      }));
     }
+
+    let entry = this.candidateBatches.get(topic);
+    if (!entry) {
+      entry = { list: [], timer: null, extraPayload };
+      this.candidateBatches.set(topic, entry);
+    }
+    entry.list.push(...list);
+    if (!entry.timer) {
+      entry.timer = setTimeout(() => this.flushCandidateBatch(topic, extraPayload), 120);
+    }
+  }
+
+  flushCandidateBatch(topic, extraPayload) {
+    const entry = this.candidateBatches.get(topic);
+    if (!entry || entry.list.length === 0 || !this.signaling) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    const candidates = entry.list.splice(0, entry.list.length);
+    this.signaling.send(topic, Object.assign({ type: 'CANDIDATES', candidates }, extraPayload || entry.extraPayload || {}));
   }
 
   // =========================================================================
@@ -371,11 +427,11 @@ export class SyncEngine {
     console.log(`[SyncEngine Host] Starting Watch Party for room: ${this.roomId} (TURN relays configured: ${this.customTurnServers.length})`);
 
     const hostClientId = 'host_' + Math.random().toString(36).substring(2, 8);
-    this.signaling = new MqttSignaling(hostClientId);
+    this.signaling = new NtfySignaling(hostClientId);
     await this.signaling.connect();
 
-    // Host subscribes to incoming messages from any viewer in this room
-    await this.signaling.subscribe(`cinesync/v2/${this.roomId}/host/#`);
+    // Host subscribes on HTTPS 443 to incoming signals for this room
+    await this.signaling.subscribe(this.hostTopic());
 
     // Listen for viewer signals
     this.signaling.onMessage((topic, data) => {
@@ -430,15 +486,21 @@ export class SyncEngine {
         break;
       }
 
-      case 'CANDIDATE': {
-        if (!data.candidate || (typeof data.candidate === 'object' && !data.candidate.candidate)) return;
+      case 'CANDIDATE':
+      case 'CANDIDATES': {
+        const list = data.type === 'CANDIDATES' ? (data.candidates || []) : (data.candidate ? [data.candidate] : []);
+        const valid = list.filter((c) => c && (typeof c !== 'object' || c.candidate));
+        if (valid.length === 0) return;
+
         const clientObj = this.clients.get(clientId);
         if (clientObj && clientObj.pc) {
           if (clientObj.pc.remoteDescription && clientObj.pc.remoteDescription.type) {
-            await this.addCandidateSafe(clientObj.pc, data.candidate, `[SyncEngine Host ${clientId}]`);
+            for (const cand of valid) {
+              await this.addCandidateSafe(clientObj.pc, cand, `[SyncEngine Host ${clientId}]`);
+            }
           } else {
-            console.log(`[SyncEngine Host] Buffering ICE candidate from ${clientId} (no remoteDescription yet)`);
-            clientObj.pendingCandidates.push(data.candidate);
+            console.log(`[SyncEngine Host] Buffering ${valid.length} ICE candidate(s) from ${clientId}`);
+            clientObj.pendingCandidates.push(...valid);
           }
         }
         break;
@@ -484,7 +546,7 @@ export class SyncEngine {
       if (existing.pc && existing.pc.connectionState !== 'closed' && existing.pc.connectionState !== 'failed') {
         console.log(`[SyncEngine Host] Client ${clientId} is already negotiating. Re-sending local offer.`);
         if (existing.pc.localDescription) {
-          this.signaling.send(`cinesync/v2/${this.roomId}/client/${clientId}`, {
+          this.signaling.send(this.clientTopic(clientId), {
             type: 'OFFER',
             sdp: existing.pc.localDescription,
             iceServers: this.customTurnServers.length > 0 ? this.customTurnServers : undefined
@@ -580,7 +642,7 @@ export class SyncEngine {
 
     // 3. ICE Candidate gathering & logging
     pc.onicecandidate = (event) => {
-      this.emitIceCandidate(`cinesync/v2/${this.roomId}/client/${clientId}`, {}, event, `[SyncEngine Host ${clientId}]`);
+      this.emitIceCandidate(this.clientTopic(clientId), {}, event, `[SyncEngine Host ${clientId}]`);
     };
 
     pc.onicecandidateerror = (event) => {
@@ -596,7 +658,7 @@ export class SyncEngine {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      this.signaling.send(`cinesync/v2/${this.roomId}/client/${clientId}`, {
+      this.signaling.send(this.clientTopic(clientId), {
         type: 'OFFER',
         sdp: pc.localDescription,
         iceServers: this.customTurnServers.length > 0 ? this.customTurnServers : undefined
@@ -816,12 +878,29 @@ export class SyncEngine {
         resolve(wrapper);
       };
 
+      let sawSrflx = false;
+      let sawRelay = false;
+
       const failConnection = (errMsg, code = 'CONNECTION_FAILED') => {
         cleanup();
         this.onStatusChange('error', { code, error: { message: errMsg } });
         if (!isResolved) {
           isResolved = true;
           reject(new Error(errMsg));
+        }
+      };
+
+      const reportIceFailure = () => {
+        if (sawRelay) {
+          failConnection(
+            'WebRTC P2P failed even with a TURN relay configured. Check that your TURN credentials/URL in Room Settings are valid.',
+            'ICE_FAILED_TURN'
+          );
+        } else {
+          failConnection(
+            'Host replied, but WebRTC P2P media was blocked (no TURN relay). On 4G/5G Mobile Data (Symmetric NAT) or Chrome ↔ Firefox same-PC, Host must configure a free TURN relay in Room Settings.',
+            'ICE_FAILED_NO_TURN'
+          );
         }
       };
 
@@ -844,17 +923,13 @@ export class SyncEngine {
           this.onStreamReceived(streamToPass);
         };
 
-        // Track connection state — only mark connected once media/ICE transport actually establishes!
         pc.onconnectionstatechange = () => {
           console.log('[SyncEngine Client] WebRTC connectionState:', pc.connectionState);
           if (pc.connectionState === 'connected') {
             markConnected();
           } else if (pc.connectionState === 'failed') {
             console.warn('[SyncEngine Client] WebRTC connectionState failed.');
-            failConnection(
-              'Direct P2P video stream failed (blocked by browser loopback, NAT, or firewall). Try Chrome-to-Chrome locally, test across separate networks, or add a free TURN relay in Room Settings.',
-              'ICE_FAILED'
-            );
+            reportIceFailure();
           }
         };
 
@@ -864,14 +939,10 @@ export class SyncEngine {
             markConnected();
           } else if (pc.iceConnectionState === 'failed') {
             console.warn('[SyncEngine Client] ICE negotiation failed.');
-            failConnection(
-              'Direct P2P video stream failed (ICE failed). Firefox blocks local 127.0.0.1 loopback by default and strict routers need a TURN relay. Configure a free TURN relay in Room Settings or join from another device.',
-              'ICE_FAILED'
-            );
+            reportIceFailure();
           }
         };
 
-        // Receive WebRTC DataChannel created by Host
         pc.ondatachannel = (event) => {
           console.log('[SyncEngine Client] DataChannel received from Host!');
           const dc = event.channel;
@@ -910,10 +981,14 @@ export class SyncEngine {
 
         pc.onicecandidate = (event) => {
           this.emitIceCandidate(
-            `cinesync/v2/${this.roomId}/host/${this.clientId}`,
+            this.hostTopic(),
             { clientId: this.clientId },
             event,
-            '[SyncEngine Client]'
+            '[SyncEngine Client]',
+            (candStr) => {
+              if (candStr.includes(' typ srflx ')) sawSrflx = true;
+              if (candStr.includes(' typ relay ')) sawRelay = true;
+            }
           );
         };
 
@@ -925,16 +1000,17 @@ export class SyncEngine {
       };
 
       try {
+        this.onStatusChange('progress', { step: 1, title: 'Step 1/3: Connecting...', message: 'Opening HTTPS (port 443) signaling channel...' });
+
         const localResolved = await resolveIceServers();
         this.iceServers = localResolved.allServers;
         this.clientPendingCandidates = [];
 
-        this.signaling = new MqttSignaling(this.clientId);
+        this.signaling = new NtfySignaling(this.clientId);
         await this.signaling.connect();
 
-        // 1. Subscribe to client-specific channel
-        const clientTopic = `cinesync/v2/${this.roomId}/client/${this.clientId}`;
-        await this.signaling.subscribe(clientTopic);
+        // 1. Subscribe on HTTPS 443 to client-specific channel
+        await this.signaling.subscribe(this.clientTopic(this.clientId));
 
         // 2. Listen for signals from Host
         this.signaling.onMessage(async (topic, data) => {
@@ -953,9 +1029,20 @@ export class SyncEngine {
                 joinRetryInterval = null;
               }
 
-              // Merge any TURN relays provided by the Host with our local ICE config
               const hostRelays = Array.isArray(data.iceServers) ? data.iceServers : [];
+              if (hostRelays.length > 0 || localResolved.customTurnServers.length > 0) {
+                sawRelay = true;
+              }
               const mergedIce = [...hostRelays, ...this.iceServers];
+
+              this.onStatusChange('progress', {
+                step: 3,
+                title: 'Step 3/3: Host Replied!',
+                message: sawRelay
+                  ? 'Testing WebRTC route via TURN relay + STUN...'
+                  : 'Testing direct P2P route (no TURN relay configured)...'
+              });
+
               const pc = createClientPc(mergedIce);
 
               try {
@@ -972,7 +1059,7 @@ export class SyncEngine {
                 const answer = await pc.createAnswer();
                 await pc.setLocalDescription(answer);
 
-                this.signaling.send(`cinesync/v2/${this.roomId}/host/${this.clientId}`, {
+                this.signaling.send(this.hostTopic(), {
                   type: 'ANSWER',
                   clientId: this.clientId,
                   sdp: pc.localDescription
@@ -984,13 +1071,25 @@ export class SyncEngine {
               break;
             }
 
-            case 'CANDIDATE': {
-              if (!data.candidate || (typeof data.candidate === 'object' && !data.candidate.candidate)) return;
+            case 'CANDIDATE':
+            case 'CANDIDATES': {
+              const list = data.type === 'CANDIDATES' ? (data.candidates || []) : (data.candidate ? [data.candidate] : []);
+              const valid = list.filter((c) => c && (typeof c !== 'object' || c.candidate));
+              if (valid.length === 0) return;
+
+              valid.forEach((c) => {
+                const s = (c && c.candidate) || '';
+                if (s.includes(' typ relay ')) sawRelay = true;
+                if (s.includes(' typ srflx ')) sawSrflx = true;
+              });
+
               if (this.clientPc && this.clientPc.remoteDescription && this.clientPc.remoteDescription.type) {
-                await this.addCandidateSafe(this.clientPc, data.candidate, '[SyncEngine Client]');
+                for (const cand of valid) {
+                  await this.addCandidateSafe(this.clientPc, cand, '[SyncEngine Client]');
+                }
               } else {
-                console.log('[SyncEngine Client] Buffering ICE candidate from Host (no remoteDescription yet)');
-                this.clientPendingCandidates.push(data.candidate);
+                console.log(`[SyncEngine Client] Buffering ${valid.length} ICE candidate(s) from Host`);
+                this.clientPendingCandidates.push(...valid);
               }
               break;
             }
@@ -998,10 +1097,16 @@ export class SyncEngine {
         });
 
         // 3. Send JOIN signal to Host with retry until first offer received
+        this.onStatusChange('progress', {
+          step: 2,
+          title: 'Step 2/3: Waiting for Host...',
+          message: `Signaling room "${this.roomId}" over HTTPS 443...`
+        });
+
         const sendJoin = () => {
           if (isResolved || hasReceivedOffer) return;
           console.log(`[SyncEngine Client] Sending JOIN signal to Host (room: ${this.roomId})...`);
-          this.signaling.send(`cinesync/v2/${this.roomId}/host/${this.clientId}`, {
+          this.signaling.send(this.hostTopic(), {
             type: 'JOIN',
             clientId: this.clientId,
             name: this.userName,
@@ -1014,11 +1119,15 @@ export class SyncEngine {
 
         // 4. Connection Timeout Safeguard
         timeoutTimer = setTimeout(() => {
-          const errMsg = hasReceivedOffer
-            ? `P2P media connection to "${this.roomId}" timed out. Strict NAT or browser loopback blocking may require a TURN relay in Settings.`
-            : `Connection to host "${this.roomId}" timed out. Make sure the Host tab is open and has started the party!`;
-          failConnection(errMsg, hasReceivedOffer ? 'ICE_FAILED' : 'TIMEOUT');
-        }, 25000);
+          if (!hasReceivedOffer) {
+            failConnection(
+              `Host "${this.roomId}" did not answer over HTTPS signaling. Make sure the Host tab is still open and has not crashed.`,
+              'HOST_NO_REPLY'
+            );
+          } else {
+            reportIceFailure();
+          }
+        }, 22000);
 
       } catch (err) {
         failConnection(err.message || 'Connection failed', 'INIT_ERROR');
@@ -1090,7 +1199,7 @@ export class SyncEngine {
         sent = true;
       }
       if (!sent && this.signaling) {
-        this.signaling.send(`cinesync/v2/${this.roomId}/host/${this.clientId}`, payload);
+        this.signaling.send(this.hostTopic(), payload);
       }
     }
   }
@@ -1116,7 +1225,7 @@ export class SyncEngine {
       if (this.hostConn && this.hostConn.open) {
         this.hostConn.send(payload);
       } else if (this.signaling) {
-        this.signaling.send(`cinesync/v2/${this.roomId}/host/${this.clientId}`, payload);
+        this.signaling.send(this.hostTopic(), payload);
       }
     }
   }
@@ -1138,7 +1247,7 @@ export class SyncEngine {
       if (this.hostConn && this.hostConn.open) {
         this.hostConn.send(payload);
       } else if (this.signaling) {
-        this.signaling.send(`cinesync/v2/${this.roomId}/host/${this.clientId}`, payload);
+        this.signaling.send(this.hostTopic(), payload);
       }
     }
   }
@@ -1163,6 +1272,12 @@ export class SyncEngine {
   destroy() {
     this.isDestroyed = true;
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    if (this.candidateBatches) {
+      this.candidateBatches.forEach((b) => {
+        if (b.timer) clearTimeout(b.timer);
+      });
+      this.candidateBatches.clear();
+    }
 
     if (this.clientDc) {
       try { this.clientDc.close(); } catch (e) {}

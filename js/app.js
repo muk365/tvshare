@@ -127,6 +127,9 @@ class App {
       qrContainer: document.getElementById('qrContainer'),
 
       // TURN Relay Modal & Buttons
+      lobbyP2PNotice: document.getElementById('lobbyP2PNotice'),
+      lobbyP2PNoticeText: document.getElementById('lobbyP2PNoticeText'),
+      lobbyTurnConfigBtn: document.getElementById('lobbyTurnConfigBtn'),
       openTurnFromErrorBtn: document.getElementById('openTurnFromErrorBtn'),
       openTurnSettingsBtn: document.getElementById('openTurnSettingsBtn'),
       turnStatusSummary: document.getElementById('turnStatusSummary'),
@@ -311,6 +314,9 @@ class App {
     }
     if (this.dom.openTurnSettingsBtn) {
       this.dom.openTurnSettingsBtn.addEventListener('click', () => this.openTurnModal());
+    }
+    if (this.dom.lobbyTurnConfigBtn) {
+      this.dom.lobbyTurnConfigBtn.addEventListener('click', () => this.openTurnModal());
     }
 
     // Autohide Controls on Idle
@@ -760,6 +766,9 @@ class App {
       });
 
       await this.syncEngine.startHost(null, outboundStream);
+      if (this.syncEngine.customTurnServers.length === 0) {
+        this.uiManager.showToast('No TURN relay configured: works on standard Wi-Fi; 4G/5G mobile data requires TURN in Room Settings.', 'warning', 5500);
+      }
 
       // Load and broadcast subtitles if selected in lobby
       if (this.pendingSubtitleFile) {
@@ -933,7 +942,10 @@ class App {
           }
         },
         onStatusChange: (status, info) => {
-          if (status === 'connected') {
+          if (status === 'progress') {
+            if (this.dom.loadingTitle && info.title) this.dom.loadingTitle.innerText = info.title;
+            if (this.dom.loadingSub && info.message) this.dom.loadingSub.innerText = info.message;
+          } else if (status === 'connected') {
             clearTimeout(connectTimer);
             this.currentRoomId = targetRoomId;
             if (this.dom.playerLoadingState) {
@@ -949,7 +961,7 @@ class App {
             if (this.dom.loadingTitle) this.dom.loadingTitle.innerText = 'Connection Failed';
             if (this.dom.loadingSub) this.dom.loadingSub.innerText = `${info.error.message || info.error}`;
             if (this.dom.retryConnectBtn) this.dom.retryConnectBtn.style.display = 'inline-flex';
-            if (this.dom.openTurnFromErrorBtn && info && info.code === 'ICE_FAILED') {
+            if (this.dom.openTurnFromErrorBtn && info && (info.code === 'ICE_FAILED_NO_TURN' || info.code === 'ICE_FAILED_TURN')) {
               this.dom.openTurnFromErrorBtn.style.display = 'inline-flex';
             }
             this.uiManager.showToast(`Connection error: ${info.error.message || info.error}`, 'error');
@@ -1440,15 +1452,32 @@ class App {
   }
 
   refreshTurnSummary() {
-    if (!this.dom.turnStatusSummary) return;
     const hasApi = Boolean((localStorage.getItem('cinesync_turn_api_url') || '').trim());
     const hasManual = Boolean((localStorage.getItem('cinesync_turn_urls') || '').trim());
-    if (hasApi || hasManual) {
-      this.dom.turnStatusSummary.innerText = '✅ Custom TURN relay active (shared automatically with viewers)';
-      this.dom.turnStatusSummary.style.color = '#34d399';
-    } else {
-      this.dom.turnStatusSummary.innerText = 'Optional free relay for Chrome ↔ Firefox on same PC or strict 4G/routers';
-      this.dom.turnStatusSummary.style.color = '';
+    const active = hasApi || hasManual;
+
+    if (this.dom.turnStatusSummary) {
+      if (active) {
+        this.dom.turnStatusSummary.innerText = '✅ Custom TURN relay active (shared automatically with viewers)';
+        this.dom.turnStatusSummary.style.color = '#34d399';
+      } else {
+        this.dom.turnStatusSummary.innerText = 'Optional free relay for 4G/5G Mobile Data, Chrome↔Firefox same-PC, or strict routers';
+        this.dom.turnStatusSummary.style.color = '';
+      }
+    }
+
+    if (this.dom.lobbyP2PNotice && this.dom.lobbyP2PNoticeText) {
+      if (active) {
+        this.dom.lobbyP2PNotice.style.background = 'rgba(16, 185, 129, 0.08)';
+        this.dom.lobbyP2PNotice.style.borderColor = 'rgba(16, 185, 129, 0.35)';
+        this.dom.lobbyP2PNotice.style.color = '#6ee7b7';
+        this.dom.lobbyP2PNoticeText.innerHTML = '✅ <strong>TURN Relay Active:</strong> Shared automatically with viewers (supports 4G/5G Mobile Data, Chrome↔Firefox &amp; strict NATs).';
+      } else {
+        this.dom.lobbyP2PNotice.style.background = 'rgba(245, 158, 11, 0.08)';
+        this.dom.lobbyP2PNotice.style.borderColor = 'rgba(245, 158, 11, 0.3)';
+        this.dom.lobbyP2PNotice.style.color = '#fcd34d';
+        this.dom.lobbyP2PNoticeText.innerHTML = '⚠️ <strong>Direct P2P (No TURN Relay):</strong> Works between standard home Wi-Fi/Fiber PCs. <strong>Mobile Data (4G/5G), same-LAN without loopback, or Chrome↔Firefox same-PC require a free TURN relay</strong> (and same-PC Chromium double-decode may trigger <code>STATUS_BREAKPOINT</code>).';
+      }
     }
   }
 
