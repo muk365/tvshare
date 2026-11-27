@@ -210,8 +210,23 @@ class App {
     // Video Events
     this.dom.videoElement.addEventListener('timeupdate', () => this.handleTimeUpdate());
     this.dom.videoElement.addEventListener('loadedmetadata', () => this.handleMetadataLoaded());
-    this.dom.videoElement.addEventListener('play', () => this.updatePlayIcon(true));
-    this.dom.videoElement.addEventListener('pause', () => this.updatePlayIcon(false));
+    this.dom.videoElement.addEventListener('seeked', () => {
+      if (this.isHost && this.syncEngine) {
+        this.syncEngine.broadcast(this.buildHostSyncState());
+      }
+    });
+    this.dom.videoElement.addEventListener('play', () => {
+      this.updatePlayIcon(true);
+      if (this.isHost && this.syncEngine) {
+        this.syncEngine.broadcast(this.buildHostSyncState(true));
+      }
+    });
+    this.dom.videoElement.addEventListener('pause', () => {
+      this.updatePlayIcon(false);
+      if (this.isHost && this.syncEngine) {
+        this.syncEngine.broadcast(this.buildHostSyncState(false));
+      }
+    });
 
     // Fullscreen & PiP
     this.dom.fullscreenBtn.addEventListener('click', () => this.toggleFullscreen());
@@ -425,10 +440,17 @@ class App {
     }
 
     // Offset controls
+    const syncHostSubtitleOffset = () => {
+      if (this.isHost && this.syncEngine) {
+        this.syncEngine.broadcast(this.buildHostSyncState());
+      }
+    };
+
     if (this.dom.offsetMinusBtn) {
       this.dom.offsetMinusBtn.addEventListener('click', () => {
         const offset = this.subtitleEngine.adjustOffset(-0.5);
         this.dom.offsetValue.innerText = `${offset > 0 ? '+' : ''}${offset.toFixed(1)}s`;
+        syncHostSubtitleOffset();
       });
     }
 
@@ -436,6 +458,7 @@ class App {
       this.dom.offsetPlusBtn.addEventListener('click', () => {
         const offset = this.subtitleEngine.adjustOffset(0.5);
         this.dom.offsetValue.innerText = `${offset > 0 ? '+' : ''}${offset.toFixed(1)}s`;
+        syncHostSubtitleOffset();
       });
     }
 
@@ -443,6 +466,7 @@ class App {
       this.dom.offsetResetBtn.addEventListener('click', () => {
         this.subtitleEngine.resetOffset();
         this.dom.offsetValue.innerText = '0.0s';
+        syncHostSubtitleOffset();
       });
     }
 
@@ -541,9 +565,10 @@ class App {
 
       this.uiManager.showToast(`Subtitles "${name}" loaded!`, 'success');
 
-      // If Host, broadcast to all viewers
+      // If Host, broadcast to all viewers alongside latest movie timestamp
       if (this.isHost && this.syncEngine) {
         this.syncEngine.syncSubtitles(vttText, name);
+        this.syncEngine.broadcast(this.buildHostSyncState());
       }
     } catch (err) {
       this.uiManager.showToast(`Could not load subtitles: ${err.message}`, 'error');
@@ -730,6 +755,19 @@ class App {
   // HOST WORKFLOW
   // =========================================================================
 
+  buildHostSyncState(forcedPlaying = null) {
+    const video = this.dom.videoElement;
+    return {
+      type: 'SYNC_STATE',
+      currentTime: video ? video.currentTime : 0,
+      duration: video ? (video.duration || 0) : 0,
+      isPlaying: typeof forcedPlaying === 'boolean' ? forcedPlaying : (video ? !video.paused : false),
+      title: this.currentVideoFile ? this.currentVideoFile.name : '',
+      allowViewerControls: this.allowViewerControls,
+      hostSubtitleOffset: this.subtitleEngine ? this.subtitleEngine.timeOffset : 0
+    };
+  }
+
   async handleStartHost() {
     const hostName = this.dom.hostNameInput.value.trim() || 'Alex (Host)';
 
@@ -739,6 +777,7 @@ class App {
     }
 
     this.isHost = true;
+    this.subtitleEngine.setExternalClockMode(false);
     this.dom.hostBtn.disabled = true;
     this.dom.hostBtn.innerText = 'Starting Room...';
 
@@ -805,14 +844,7 @@ class App {
         },
         onStateSync: (event) => {
           if (event.type === 'HEARTBEAT_TICK' || event.type === 'REQUEST_LATEST_STATE') {
-            const state = {
-              type: 'SYNC_STATE',
-              currentTime: this.dom.videoElement.currentTime,
-              duration: this.dom.videoElement.duration || 0,
-              isPlaying: !this.dom.videoElement.paused,
-              title: this.currentVideoFile.name,
-              allowViewerControls: this.allowViewerControls
-            };
+            const state = this.buildHostSyncState();
 
             if (event.targetConn) {
               event.targetConn.send(state);
@@ -887,6 +919,7 @@ class App {
     }
 
     this.isHost = false;
+    this.subtitleEngine.setExternalClockMode(true);
     this.currentRoomId = targetRoomId;
     localStorage.setItem('cinesync_username', clientName);
 
@@ -974,7 +1007,10 @@ class App {
         },
         onStateSync: (data) => {
           if (data.title) this.dom.videoTitle.innerText = data.title;
-          if (data.duration) this.videoDuration = data.duration;
+          if (typeof data.duration === 'number' && isFinite(data.duration) && data.duration > 0) {
+            this.videoDuration = data.duration;
+            this.dom.timeTotal.innerText = UIManager.formatTime(data.duration);
+          }
           if (typeof data.allowViewerControls === 'boolean') {
             this.allowViewerControls = data.allowViewerControls;
           }
@@ -984,6 +1020,12 @@ class App {
               const pct = (data.currentTime / this.videoDuration) * 100;
               this.dom.timelineProgress.style.width = `${pct}%`;
             }
+            // Drive Viewer subtitles from Host's real movie timestamp instead of the live 00:00 WebRTC stream clock!
+            this.subtitleEngine.syncExternalClock(
+              data.currentTime,
+              typeof data.isPlaying === 'boolean' ? data.isPlaying : !this.dom.videoElement.paused,
+              data.hostSubtitleOffset || 0
+            );
           }
 
           // Sync play/pause state from host
@@ -998,13 +1040,19 @@ class App {
           if (data.action === 'PLAY') {
             this.uiManager.triggerCenterSplash('play');
             this.dom.videoElement.play().catch(() => {});
+            if (typeof data.time === 'number') this.subtitleEngine.syncExternalClock(data.time, true, this.subtitleEngine.hostOffset);
           } else if (data.action === 'PAUSE') {
             this.uiManager.triggerCenterSplash('pause');
             this.dom.videoElement.pause();
+            if (typeof data.time === 'number') this.subtitleEngine.syncExternalClock(data.time, false, this.subtitleEngine.hostOffset);
           } else if (data.action === 'SKIP_FORWARD') {
             this.uiManager.triggerCenterSplash('forward5');
+            if (typeof data.time === 'number') this.subtitleEngine.syncExternalClock(data.time, this.subtitleEngine.externalIsPlaying, this.subtitleEngine.hostOffset);
           } else if (data.action === 'SKIP_BACKWARD') {
             this.uiManager.triggerCenterSplash('backward5');
+            if (typeof data.time === 'number') this.subtitleEngine.syncExternalClock(data.time, this.subtitleEngine.externalIsPlaying, this.subtitleEngine.hostOffset);
+          } else if (data.action === 'SEEK' && typeof data.time === 'number') {
+            this.subtitleEngine.syncExternalClock(data.time, this.subtitleEngine.externalIsPlaying, this.subtitleEngine.hostOffset);
           }
         },
         onStatusChange: (status, info) => {
@@ -1105,20 +1153,14 @@ class App {
     }
 
     if (this.isHost && this.syncEngine) {
+      const forcedPlaying = action === 'PLAY' ? true : action === 'PAUSE' ? false : null;
       this.syncEngine.broadcast({
         type: 'ACTION_EXECUTED',
         action,
         time: video.currentTime,
         sender
       });
-      this.syncEngine.broadcast({
-        type: 'SYNC_STATE',
-        currentTime: video.currentTime,
-        duration: video.duration || 0,
-        isPlaying: !video.paused,
-        title: this.currentVideoFile ? this.currentVideoFile.name : '',
-        allowViewerControls: this.allowViewerControls
-      });
+      this.syncEngine.broadcast(this.buildHostSyncState(forcedPlaying));
     }
   }
 
@@ -1184,20 +1226,22 @@ class App {
 
   handleTimeUpdate() {
     const video = this.dom.videoElement;
-    const cur = video.currentTime;
-    const dur = this.videoDuration || video.duration || 0;
+    const cur = this.isHost ? video.currentTime : this.subtitleEngine.getEffectiveTime();
+    const dur = this.videoDuration || (isFinite(video.duration) ? video.duration : 0);
 
     this.dom.timeCurrent.innerText = UIManager.formatTime(cur);
 
     if (dur > 0) {
-      const pct = (cur / dur) * 100;
+      const pct = Math.min(100, (cur / dur) * 100);
       this.dom.timelineProgress.style.width = `${pct}%`;
     }
   }
 
   handleMetadataLoaded() {
-    this.videoDuration = this.dom.videoElement.duration;
-    this.dom.timeTotal.innerText = UIManager.formatTime(this.videoDuration);
+    if (this.isHost && isFinite(this.dom.videoElement.duration)) {
+      this.videoDuration = this.dom.videoElement.duration;
+      this.dom.timeTotal.innerText = UIManager.formatTime(this.videoDuration);
+    }
   }
 
   updatePlayIcon(isPlaying) {

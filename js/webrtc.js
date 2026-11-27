@@ -828,7 +828,7 @@ export class SyncEngine {
       if (this.isHost && this.clients.size > 0) {
         this.onStateSync({ type: 'HEARTBEAT_TICK' });
       }
-    }, 2500);
+    }, 1000);
   }
 
   // =========================================================================

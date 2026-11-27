@@ -17,9 +17,17 @@ export class SubtitleEngine {
     this.currentVttText = '';
     this.currentFileName = '';
     this.isEnabled = true;
-    this.timeOffset = 0; // In seconds
+    this.timeOffset = 0; // Local user fine-tuning offset in seconds
+    this.hostOffset = 0; // Host-configured subtitle offset synced to viewers
     this.fontSize = localStorage.getItem('cinesync_sub_size') || 'normal'; // 'small' | 'normal' | 'large'
     this.verticalPosition = parseInt(localStorage.getItem('cinesync_sub_bottom') || '12', 10); // In percent (5% - 75%)
+
+    // External Host clock for Viewers (live WebRTC MediaStream video.currentTime starts at 0 and never reflects movie seeks!)
+    this.useExternalClock = false;
+    this.externalBaseTime = 0;
+    this.externalSyncPerfMs = 0;
+    this.externalIsPlaying = false;
+    this.externalTickTimer = null;
 
     this.initOverlay();
     this.bindEvents();
@@ -30,10 +38,65 @@ export class SubtitleEngine {
     this.setVerticalPosition(this.verticalPosition);
   }
 
-  bindEvents() {
-    // Listen to video time updates to render current subtitle cue
-    const onUpdate = () => {
+  /**
+   * Switches between local <video>.currentTime (Host) and Host-synced interpolated clock (Viewer).
+   * @param {boolean} enabled
+   */
+  setExternalClockMode(enabled) {
+    this.useExternalClock = Boolean(enabled);
+    if (this.externalTickTimer) {
+      clearInterval(this.externalTickTimer);
+      this.externalTickTimer = null;
+    }
+    if (this.useExternalClock) {
+      // Remove any native <track> on viewers so mobile OS players don't show unsynced 00:00 captions
       if (this.video) {
+        this.video.querySelectorAll('track').forEach((t) => t.remove());
+      }
+      this.externalTickTimer = setInterval(() => {
+        this.renderCurrentCue(this.getEffectiveTime());
+      }, 80);
+    }
+  }
+
+  /**
+   * Updates Viewer's interpolated movie clock from Host SYNC_STATE.
+   * @param {number} hostTimeSeconds
+   * @param {boolean} isPlaying
+   * @param {number} [hostSubtitleOffset=0]
+   */
+  syncExternalClock(hostTimeSeconds, isPlaying, hostSubtitleOffset = 0) {
+    if (typeof hostTimeSeconds !== 'number' || Number.isNaN(hostTimeSeconds)) return;
+    this.externalBaseTime = Math.max(0, hostTimeSeconds);
+    this.externalSyncPerfMs = performance.now();
+    this.externalIsPlaying = Boolean(isPlaying);
+
+    if (typeof hostSubtitleOffset === 'number' && !Number.isNaN(hostSubtitleOffset) && hostSubtitleOffset !== this.hostOffset) {
+      this.hostOffset = hostSubtitleOffset;
+      this.recalculateCues();
+    }
+
+    if (this.useExternalClock) {
+      this.renderCurrentCue(this.getEffectiveTime());
+    }
+  }
+
+  /**
+   * Returns current movie timestamp in seconds (local video clock on Host, interpolated Host clock on Viewer).
+   */
+  getEffectiveTime() {
+    if (this.useExternalClock) {
+      if (!this.externalIsPlaying) return this.externalBaseTime;
+      const elapsedSec = Math.max(0, (performance.now() - this.externalSyncPerfMs) / 1000);
+      return this.externalBaseTime + elapsedSec;
+    }
+    return this.video ? (this.video.currentTime || 0) : 0;
+  }
+
+  bindEvents() {
+    // Listen to video time updates on Host (Viewer uses externalTickTimer + syncExternalClock)
+    const onUpdate = () => {
+      if (!this.useExternalClock && this.video) {
         this.renderCurrentCue(this.video.currentTime);
       }
     };
@@ -135,21 +198,22 @@ export class SubtitleEngine {
     this.rawCues = SubtitleEngine.parseVtt(vttText);
     this.recalculateCues();
 
-    // Mount native track (kept hidden so custom overlay handles the visual presentation)
-    this.mountNativeTrack(vttText, fileName);
-
-    // Render immediately if video has a position
-    if (this.video) {
-      this.renderCurrentCue(this.video.currentTime);
+    // Mount native track on Host only (on Viewers, native <track> follows the live 00:00 stream clock instead of Host time)
+    if (!this.useExternalClock) {
+      this.mountNativeTrack(vttText, fileName);
     }
+
+    // Render immediately at current effective movie position
+    this.renderCurrentCue(this.getEffectiveTime());
 
     return { vttText: this.currentVttText, name: fileName };
   }
 
   recalculateCues() {
+    const totalOffset = this.timeOffset + (this.useExternalClock ? this.hostOffset : 0);
     this.cues = this.rawCues.map(c => ({
-      start: Math.max(0, c.start + this.timeOffset),
-      end: Math.max(0, c.end + this.timeOffset),
+      start: Math.max(0, c.start + totalOffset),
+      end: Math.max(0, c.end + totalOffset),
       text: c.text
     }));
   }
@@ -189,11 +253,14 @@ export class SubtitleEngine {
       return;
     }
 
-    // Find cue matching current time
-    const activeCue = this.cues.find(c => currentTime >= c.start && currentTime <= c.end);
+    // Find all cues active at current time (handles overlapping dialogue lines cleanly)
+    const activeCues = this.cues.filter(c => currentTime >= c.start && currentTime <= c.end);
 
-    if (activeCue) {
-      this.overlayText.innerText = activeCue.text;
+    if (activeCues.length > 0) {
+      const cleanText = activeCues
+        .map(c => c.text.replace(/<[^>]+>/g, ''))
+        .join('\n');
+      this.overlayText.innerText = cleanText;
       this.overlayContainer.style.display = 'block';
     } else {
       this.overlayContainer.style.display = 'none';
@@ -210,8 +277,8 @@ export class SubtitleEngine {
 
     if (!this.isEnabled && this.overlayContainer) {
       this.overlayContainer.style.display = 'none';
-    } else if (this.video) {
-      this.renderCurrentCue(this.video.currentTime);
+    } else {
+      this.renderCurrentCue(this.getEffectiveTime());
     }
 
     return this.isEnabled;
@@ -224,18 +291,14 @@ export class SubtitleEngine {
   adjustOffset(deltaSeconds) {
     this.timeOffset += deltaSeconds;
     this.recalculateCues();
-    if (this.video) {
-      this.renderCurrentCue(this.video.currentTime);
-    }
+    this.renderCurrentCue(this.getEffectiveTime());
     return this.timeOffset;
   }
 
   resetOffset() {
     this.timeOffset = 0;
     this.recalculateCues();
-    if (this.video) {
-      this.renderCurrentCue(this.video.currentTime);
-    }
+    this.renderCurrentCue(this.getEffectiveTime());
     return 0;
   }
 
