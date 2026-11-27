@@ -25,9 +25,13 @@ export class AudioEngine {
 
     try {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      this.audioCtx = new AudioContextClass();
+      try {
+        this.audioCtx = new AudioContextClass({ sampleRate: 48000 });
+      } catch {
+        this.audioCtx = new AudioContextClass();
+      }
 
-      // Create audio source node from the video element
+      // Create audio source node from the video element (the ONLY media capture attached to <video>)
       this.source = this.audioCtx.createMediaElementSource(mediaElement);
 
       // 1. Host local speaker route (controlled by localVolume)
@@ -42,12 +46,23 @@ export class AudioEngine {
       this.hostGain.connect(this.analyser);
       this.analyser.connect(this.audioCtx.destination);
 
-      // 2. Stream destination route: Stays at 1.0 full volume for WebRTC viewers!
+      // 2. Stream destination route: Downmix 5.1/7.1 movies cleanly to stereo 48kHz for WebRTC Opus!
+      this.streamGain = this.audioCtx.createGain();
+      this.streamGain.gain.setValueAtTime(1.0, this.audioCtx.currentTime);
+      this.streamGain.channelCount = 2;
+      this.streamGain.channelCountMode = 'explicit';
+      this.streamGain.channelInterpretation = 'speakers';
+
       this.streamDestination = this.audioCtx.createMediaStreamDestination();
-      this.source.connect(this.streamDestination);
+      this.streamDestination.channelCount = 2;
+      this.streamDestination.channelCountMode = 'explicit';
+      this.streamDestination.channelInterpretation = 'speakers';
+
+      this.source.connect(this.streamGain);
+      this.streamGain.connect(this.streamDestination);
 
       this.isInitialized = true;
-      console.log('[AudioEngine] Successfully initialized isolated audio routes.');
+      console.log('[AudioEngine] Successfully initialized isolated stereo 48kHz audio routes.');
     } catch (err) {
       console.warn('[AudioEngine] Web Audio routing warning (fallback will be used):', err);
       this.isInitialized = false;

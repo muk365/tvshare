@@ -655,6 +655,77 @@ class App {
     this.reactionEngine = new ReactionEngine(this.dom.reactionsCanvas);
   }
 
+  /**
+   * Captures video frames via an offscreen 2D <canvas> capped at 720p (even dimensions) instead of
+   * videoElement.captureStream(). This prevents Chromium's STATUS_BREAKPOINT crash caused by
+   * double-capturing <video> alongside Web Audio createMediaElementSource() or 10-bit/HDR D3D11 frames.
+   * @param {HTMLVideoElement} videoEl
+   * @param {number} fps
+   * @returns {MediaStream}
+   */
+  createSafeCanvasVideoStream(videoEl, fps = 30) {
+    if (this.videoCaptureCleanup) {
+      this.videoCaptureCleanup();
+      this.videoCaptureCleanup = null;
+    }
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    const syncCanvasDimensions = () => {
+      const srcW = videoEl.videoWidth || 1280;
+      const srcH = videoEl.videoHeight || 720;
+      const maxW = 1280;
+      const maxH = 720;
+      const scale = Math.min(1, maxW / srcW, maxH / srcH);
+      const targetW = Math.max(2, Math.round((srcW * scale) / 2) * 2);
+      const targetH = Math.max(2, Math.round((srcH * scale) / 2) * 2);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+    };
+
+    syncCanvasDimensions();
+
+    const drawFrame = () => {
+      if (videoEl.readyState >= 2) {
+        syncCanvasDimensions();
+        try {
+          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+        } catch (e) {}
+      }
+    };
+
+    // Draw initial frame immediately so WebRTC encoder gets valid pixels right away
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    drawFrame();
+
+    const intervalMs = Math.max(16, Math.round(1000 / fps));
+    const timerId = setInterval(() => {
+      if (!videoEl.paused && !videoEl.ended) {
+        drawFrame();
+      }
+    }, intervalMs);
+
+    const onFrameEvent = () => drawFrame();
+    videoEl.addEventListener('seeked', onFrameEvent);
+    videoEl.addEventListener('loadeddata', onFrameEvent);
+    videoEl.addEventListener('play', onFrameEvent);
+    videoEl.addEventListener('resize', syncCanvasDimensions);
+
+    this.videoCaptureCleanup = () => {
+      clearInterval(timerId);
+      videoEl.removeEventListener('seeked', onFrameEvent);
+      videoEl.removeEventListener('loadeddata', onFrameEvent);
+      videoEl.removeEventListener('play', onFrameEvent);
+      videoEl.removeEventListener('resize', syncCanvasDimensions);
+    };
+
+    return canvas.captureStream(fps);
+  }
+
   // =========================================================================
   // HOST WORKFLOW
   // =========================================================================
@@ -703,26 +774,21 @@ class App {
         this.audioEngine.setLocalVolume(this.localVolume);
       }
 
-      // 3. Capture stream for WebRTC peers
+      // 3. Capture stream safely for WebRTC peers
+      // IMPORTANT: Never combine videoElement.captureStream() with AudioContext.createMediaElementSource()
+      // on the same <video> element — doing so triggers Chromium STATUS_BREAKPOINT crashes on viewer join!
       let outboundStream = null;
       if (this.currentVideoFile.isDemoStream) {
         outboundStream = this.currentVideoFile.stream;
       } else {
-        const capture = this.dom.videoElement.captureStream 
-          ? this.dom.videoElement.captureStream(30) 
-          : this.dom.videoElement.mozCaptureStream(30);
-
+        const videoStream = this.createSafeCanvasVideoStream(this.dom.videoElement, 30);
         const cleanAudioTrack = this.audioEngine.getStreamAudioTrack();
         const outboundTracks = [
-          ...capture.getVideoTracks(),
-          cleanAudioTrack || (capture.getAudioTracks()[0] || null)
+          ...videoStream.getVideoTracks(),
+          cleanAudioTrack
         ].filter(Boolean);
 
-        if (outboundTracks.length === 0) {
-          outboundStream = capture;
-        } else {
-          outboundStream = new MediaStream(outboundTracks);
-        }
+        outboundStream = new MediaStream(outboundTracks);
       }
 
       // 4. Initialize Sync Engine in Host mode
@@ -1476,7 +1542,7 @@ class App {
         this.dom.lobbyP2PNotice.style.background = 'rgba(245, 158, 11, 0.08)';
         this.dom.lobbyP2PNotice.style.borderColor = 'rgba(245, 158, 11, 0.3)';
         this.dom.lobbyP2PNotice.style.color = '#fcd34d';
-        this.dom.lobbyP2PNoticeText.innerHTML = '⚠️ <strong>Direct P2P (No TURN Relay):</strong> Works between standard home Wi-Fi/Fiber PCs. <strong>Mobile Data (4G/5G), same-LAN without loopback, or Chrome↔Firefox same-PC require a free TURN relay</strong> (and same-PC Chromium double-decode may trigger <code>STATUS_BREAKPOINT</code>).';
+        this.dom.lobbyP2PNoticeText.innerHTML = '⚠️ <strong>Direct P2P (No TURN Relay):</strong> Works between standard home Wi-Fi/Fiber PCs and many mobile networks. <strong>Strict 4G/5G Symmetric NAT, same-LAN routers without loopback, or Chrome↔Firefox on the same PC may require a free TURN relay.</strong>';
       }
     }
   }
