@@ -4,22 +4,112 @@
  * Direct P2P WebRTC data channels and ultra-low-latency media streaming.
  */
 
-// Global STUN & Reliable ICE Configuration
-const RTC_CONFIG = {
-  iceServers: [
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
-    { urls: 'stun:stun4.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' }
-  ],
-  sdpSemantics: 'unified-plan'
-};
+// Default STUN configuration (kept lean so Firefox/Chrome ICE discovery stays fast)
+const DEFAULT_STUN_SERVERS = [
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' }
+];
 
-// Public High-Capacity WebSocket MQTT Brokers
+/**
+ * Resolves active ICE servers by combining fast STUN with any user-configured TURN relay
+ * stored in localStorage (`cinesync_turn_api_url` or `cinesync_turn_urls`).
+ * @returns {Promise<{ allServers: Array, customTurnServers: Array }>}
+ */
+export async function resolveIceServers() {
+  const customTurnServers = [];
+
+  try {
+    const apiUrl = (localStorage.getItem('cinesync_turn_api_url') || '').trim();
+    if (apiUrl) {
+      const resp = await fetch(apiUrl);
+      if (resp.ok) {
+        const fetched = await resp.json();
+        if (Array.isArray(fetched)) {
+          fetched.forEach((entry) => {
+            if (entry && entry.urls) customTurnServers.push(entry);
+          });
+        }
+      }
+    }
+
+    const manualUrls = (localStorage.getItem('cinesync_turn_urls') || '').trim();
+    const manualUser = (localStorage.getItem('cinesync_turn_user') || '').trim();
+    const manualCred = (localStorage.getItem('cinesync_turn_cred') || '').trim();
+    if (manualUrls) {
+      const urlList = manualUrls.split(',').map((u) => u.trim()).filter(Boolean);
+      if (urlList.length > 0) {
+        const entry = { urls: urlList.length === 1 ? urlList[0] : urlList };
+        if (manualUser) entry.username = manualUser;
+        if (manualCred) entry.credential = manualCred;
+        customTurnServers.push(entry);
+      }
+    }
+  } catch (err) {
+    console.warn('[ICE Config] Failed loading custom TURN config:', err);
+  }
+
+  return {
+    allServers: [...customTurnServers, ...DEFAULT_STUN_SERVERS],
+    customTurnServers
+  };
+}
+
+/**
+ * Probes an iceServers list with a temporary RTCPeerConnection to check whether a relay
+ * (`typ relay`) candidate can be allocated cleanly.
+ * @param {Array} iceServers
+ * @returns {Promise<{ hasRelay: boolean, hasSrflx: boolean, errors: string[] }>}
+ */
+export function testTurnServers(iceServers) {
+  return new Promise(async (resolve) => {
+    let hasRelay = false;
+    let hasSrflx = false;
+    const errors = [];
+    let pc = null;
+    let settled = false;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      try { if (pc) pc.close(); } catch (e) {}
+      resolve({ hasRelay, hasSrflx, errors });
+    };
+
+    const timer = setTimeout(finish, 6000);
+    try {
+      pc = new RTCPeerConnection({ iceServers });
+      pc.createDataChannel('probe');
+      pc.onicecandidate = (e) => {
+        if (!e.candidate) {
+          clearTimeout(timer);
+          return finish();
+        }
+        const cand = e.candidate.candidate || '';
+        if (cand.includes(' typ relay ')) hasRelay = true;
+        if (cand.includes(' typ srflx ')) hasSrflx = true;
+        if (hasRelay) {
+          clearTimeout(timer);
+          finish();
+        }
+      };
+      pc.onicecandidateerror = (e) => {
+        if (e.url) errors.push(`${e.url} (${e.errorCode})`);
+      };
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+    } catch (err) {
+      clearTimeout(timer);
+      errors.push(err.message);
+      finish();
+    }
+  });
+}
+
+// Public High-Capacity WebSocket MQTT Brokers (ordered by reliability & unblocked DNS)
 const BROKER_SERVERS = [
-  { host: 'broker.emqx.io', port: 8084, path: '/mqtt' },
-  { host: 'test.mosquitto.org', port: 8081, path: '' }
+  { host: 'test.mosquitto.org', port: 8081, path: '' },
+  { host: 'mqtt.eclipseprojects.io', port: 443, path: '/mqtt' },
+  { host: 'broker.emqx.io', port: 8084, path: '/mqtt' }
 ];
 
 /**
@@ -188,6 +278,8 @@ export class SyncEngine {
     this.allowClientControls = true;
     this.heartbeatTimer = null;
     this.isDestroyed = false;
+    this.iceServers = [...DEFAULT_STUN_SERVERS];
+    this.customTurnServers = [];
 
     // Host State: clientId -> { pc, dc, name, color, pendingCandidates }
     this.clients = new Map();
@@ -210,6 +302,52 @@ export class SyncEngine {
     return colors[Math.floor(Math.random() * colors.length)];
   }
 
+  /**
+   * Parses and adds a remote ICE candidate, plus a 127.0.0.1 loopback variant when `.local` mDNS is present.
+   */
+  async addCandidateSafe(pc, rawCandidate, logPrefix) {
+    try {
+      const candObj = typeof rawCandidate === 'string' ? JSON.parse(rawCandidate) : rawCandidate;
+      if (!candObj || !candObj.candidate) return; // Skip end-of-candidates empty string cleanly
+
+      await pc.addIceCandidate(new RTCIceCandidate(candObj));
+      console.log(`${logPrefix} Added remote ICE candidate:`, candObj.candidate);
+
+      if (candObj.candidate.includes('.local')) {
+        try {
+          const loopCand = Object.assign({}, candObj, {
+            candidate: candObj.candidate.replace(/[a-f0-9-]+\.local/, '127.0.0.1')
+          });
+          await pc.addIceCandidate(new RTCIceCandidate(loopCand));
+        } catch (le) {}
+      }
+    } catch (err) {
+      console.warn(`${logPrefix} addIceCandidate error:`, err);
+    }
+  }
+
+  /**
+   * Emits a gathered ICE candidate to signaling, plus a 127.0.0.1 loopback fallback for same-PC `.local` mDNS.
+   */
+  emitIceCandidate(topic, extraPayload, event, logPrefix) {
+    if (!event.candidate || !event.candidate.candidate) {
+      console.log(`${logPrefix} ICE gathering complete`);
+      return;
+    }
+    if (!this.signaling) return;
+
+    console.log(`${logPrefix} Gathered ICE candidate:`, event.candidate.candidate);
+    const candJson = event.candidate.toJSON ? event.candidate.toJSON() : event.candidate;
+    this.signaling.send(topic, Object.assign({ type: 'CANDIDATE', candidate: candJson }, extraPayload));
+
+    if (candJson.candidate.includes('.local')) {
+      const loopCand = Object.assign({}, candJson, {
+        candidate: candJson.candidate.replace(/[a-f0-9-]+\.local/, '127.0.0.1')
+      });
+      this.signaling.send(topic, Object.assign({ type: 'CANDIDATE', candidate: loopCand }, extraPayload));
+    }
+  }
+
   // =========================================================================
   // HOST INITIALIZATION & HANDSHAKE
   // =========================================================================
@@ -226,7 +364,11 @@ export class SyncEngine {
     this.roomId = customRoomId ? this.cleanRoomId(customRoomId) : randCode;
     this.mediaStream = initialStream;
 
-    console.log(`[SyncEngine Host] Starting Watch Party for room: ${this.roomId}`);
+    const resolvedIce = await resolveIceServers();
+    this.iceServers = resolvedIce.allServers;
+    this.customTurnServers = resolvedIce.customTurnServers;
+
+    console.log(`[SyncEngine Host] Starting Watch Party for room: ${this.roomId} (TURN relays configured: ${this.customTurnServers.length})`);
 
     const hostClientId = 'host_' + Math.random().toString(36).substring(2, 8);
     this.signaling = new MqttSignaling(hostClientId);
@@ -277,13 +419,7 @@ export class SyncEngine {
             if (clientObj.pendingCandidates && clientObj.pendingCandidates.length > 0) {
               console.log(`[SyncEngine Host] Processing ${clientObj.pendingCandidates.length} buffered candidates for ${clientId}`);
               for (const cand of clientObj.pendingCandidates) {
-                try {
-                  const candObj = typeof cand === 'string' ? JSON.parse(cand) : cand;
-                  await clientObj.pc.addIceCandidate(new RTCIceCandidate(candObj));
-                  console.log(`[SyncEngine Host] Added buffered candidate for ${clientId}`);
-                } catch (ce) {
-                  console.warn(`[SyncEngine Host] Failed to add buffered candidate for ${clientId}:`, ce);
-                }
+                await this.addCandidateSafe(clientObj.pc, cand, `[SyncEngine Host ${clientId}]`);
               }
               clientObj.pendingCandidates = [];
             }
@@ -295,29 +431,11 @@ export class SyncEngine {
       }
 
       case 'CANDIDATE': {
-        if (!data.candidate) return;
-        console.log(`[SyncEngine Host] Received ICE candidate from ${clientId}:`, data.candidate.candidate || data.candidate);
+        if (!data.candidate || (typeof data.candidate === 'object' && !data.candidate.candidate)) return;
         const clientObj = this.clients.get(clientId);
         if (clientObj && clientObj.pc) {
           if (clientObj.pc.remoteDescription && clientObj.pc.remoteDescription.type) {
-            try {
-              const candObj = typeof data.candidate === 'string' ? JSON.parse(data.candidate) : data.candidate;
-              await clientObj.pc.addIceCandidate(new RTCIceCandidate(candObj));
-              console.log(`[SyncEngine Host] Successfully added ICE candidate from ${clientId}`);
-
-              // If candidate contains .local mDNS, also try 127.0.0.1 for same-PC loopback
-              if (candObj.candidate && candObj.candidate.includes('.local')) {
-                try {
-                  const loopCand = Object.assign({}, candObj, {
-                    candidate: candObj.candidate.replace(/[a-f0-9-]+\.local/, '127.0.0.1')
-                  });
-                  await clientObj.pc.addIceCandidate(new RTCIceCandidate(loopCand));
-                  console.log(`[SyncEngine Host] Added 127.0.0.1 loopback candidate from ${clientId}`);
-                } catch (le) {}
-              }
-            } catch (e) {
-              console.warn('[SyncEngine Host] addIceCandidate error:', e);
-            }
+            await this.addCandidateSafe(clientObj.pc, data.candidate, `[SyncEngine Host ${clientId}]`);
           } else {
             console.log(`[SyncEngine Host] Buffering ICE candidate from ${clientId} (no remoteDescription yet)`);
             clientObj.pendingCandidates.push(data.candidate);
@@ -368,7 +486,8 @@ export class SyncEngine {
         if (existing.pc.localDescription) {
           this.signaling.send(`cinesync/v2/${this.roomId}/client/${clientId}`, {
             type: 'OFFER',
-            sdp: existing.pc.localDescription
+            sdp: existing.pc.localDescription,
+            iceServers: this.customTurnServers.length > 0 ? this.customTurnServers : undefined
           });
         }
         return;
@@ -378,7 +497,7 @@ export class SyncEngine {
       this.clients.delete(clientId);
     }
 
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
     const clientName = data.name || 'Viewer';
     const clientColor = data.color || this.getRandomColor();
 
@@ -461,27 +580,7 @@ export class SyncEngine {
 
     // 3. ICE Candidate gathering & logging
     pc.onicecandidate = (event) => {
-      if (event.candidate && this.signaling) {
-        console.log(`[SyncEngine Host] Gathered ICE candidate for ${clientId}:`, event.candidate.candidate);
-        const candJson = event.candidate.toJSON ? event.candidate.toJSON() : event.candidate;
-        this.signaling.send(`cinesync/v2/${this.roomId}/client/${clientId}`, {
-          type: 'CANDIDATE',
-          candidate: candJson
-        });
-
-        // Loopback / Same-PC Traversal: If mDNS (.local) is used, also send a 127.0.0.1 loopback candidate!
-        if (candJson.candidate && candJson.candidate.includes('.local')) {
-          const loopCand = Object.assign({}, candJson, {
-            candidate: candJson.candidate.replace(/[a-f0-9-]+\.local/, '127.0.0.1')
-          });
-          this.signaling.send(`cinesync/v2/${this.roomId}/client/${clientId}`, {
-            type: 'CANDIDATE',
-            candidate: loopCand
-          });
-        }
-      } else if (!event.candidate) {
-        console.log(`[SyncEngine Host] ICE gathering complete for ${clientId}`);
-      }
+      this.emitIceCandidate(`cinesync/v2/${this.roomId}/client/${clientId}`, {}, event, `[SyncEngine Host ${clientId}]`);
     };
 
     pc.onicecandidateerror = (event) => {
@@ -499,7 +598,8 @@ export class SyncEngine {
 
       this.signaling.send(`cinesync/v2/${this.roomId}/client/${clientId}`, {
         type: 'OFFER',
-        sdp: pc.localDescription
+        sdp: pc.localDescription,
+        iceServers: this.customTurnServers.length > 0 ? this.customTurnServers : undefined
       });
       console.log(`[SyncEngine Host] Sent SDP Offer to viewer ${clientId}`);
     } catch (offerErr) {
@@ -716,22 +816,22 @@ export class SyncEngine {
         resolve(wrapper);
       };
 
-      try {
-        this.signaling = new MqttSignaling(this.clientId);
-        await this.signaling.connect();
+      const failConnection = (errMsg, code = 'CONNECTION_FAILED') => {
+        cleanup();
+        this.onStatusChange('error', { code, error: { message: errMsg } });
+        if (!isResolved) {
+          isResolved = true;
+          reject(new Error(errMsg));
+        }
+      };
 
-        // 1. Subscribe to client-specific channel
-        const clientTopic = `cinesync/v2/${this.roomId}/client/${this.clientId}`;
-        await this.signaling.subscribe(clientTopic);
-
-        // 2. Prepare WebRTC PeerConnection
-        const pc = new RTCPeerConnection(RTC_CONFIG);
+      const createClientPc = (iceServers) => {
+        const pc = new RTCPeerConnection({ iceServers });
         this.clientPc = pc;
-        this.clientPendingCandidates = [];
 
-        // Receive remote MediaStream from Host
+        // Receive remote MediaStream tracks from Host
         pc.ontrack = (event) => {
-          console.log('[SyncEngine Client] Remote video track received from Host!', event.track.kind);
+          console.log('[SyncEngine Client] Remote media track received from Host:', event.track.kind);
           if (!this.remoteMediaStream) {
             this.remoteMediaStream = new MediaStream();
           }
@@ -742,16 +842,32 @@ export class SyncEngine {
           }
           const streamToPass = (event.streams && event.streams[0]) || this.remoteMediaStream;
           this.onStreamReceived(streamToPass);
-          markConnected();
         };
 
-        // Track connection state
+        // Track connection state — only mark connected once media/ICE transport actually establishes!
         pc.onconnectionstatechange = () => {
           console.log('[SyncEngine Client] WebRTC connectionState:', pc.connectionState);
           if (pc.connectionState === 'connected') {
             markConnected();
           } else if (pc.connectionState === 'failed') {
             console.warn('[SyncEngine Client] WebRTC connectionState failed.');
+            failConnection(
+              'Direct P2P video stream failed (blocked by browser loopback, NAT, or firewall). Try Chrome-to-Chrome locally, test across separate networks, or add a free TURN relay in Room Settings.',
+              'ICE_FAILED'
+            );
+          }
+        };
+
+        pc.oniceconnectionstatechange = () => {
+          console.log('[SyncEngine Client] iceConnectionState:', pc.iceConnectionState);
+          if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+            markConnected();
+          } else if (pc.iceConnectionState === 'failed') {
+            console.warn('[SyncEngine Client] ICE negotiation failed.');
+            failConnection(
+              'Direct P2P video stream failed (ICE failed). Firefox blocks local 127.0.0.1 loopback by default and strict routers need a TURN relay. Configure a free TURN relay in Room Settings or join from another device.',
+              'ICE_FAILED'
+            );
           }
         };
 
@@ -775,8 +891,8 @@ export class SyncEngine {
 
           dc.onmessage = (msgEvent) => {
             try {
-              const data = JSON.parse(msgEvent.data);
-              this.handleClientDataReceived(data);
+              const msgData = JSON.parse(msgEvent.data);
+              this.handleClientDataReceived(msgData);
             } catch (err) {
               console.warn('[SyncEngine Client] DataChannel parse error:', msgEvent.data);
             }
@@ -792,73 +908,67 @@ export class SyncEngine {
           };
         };
 
-        // ICE candidate handler & logging
         pc.onicecandidate = (event) => {
-          if (event.candidate && this.signaling) {
-            console.log('[SyncEngine Client] Gathered ICE candidate:', event.candidate.candidate);
-            const candJson = event.candidate.toJSON ? event.candidate.toJSON() : event.candidate;
-            this.signaling.send(`cinesync/v2/${this.roomId}/host/${this.clientId}`, {
-              type: 'CANDIDATE',
-              clientId: this.clientId,
-              candidate: candJson
-            });
-
-            // Loopback / Same-PC Traversal: If mDNS (.local) is used, also send a 127.0.0.1 loopback candidate!
-            if (candJson.candidate && candJson.candidate.includes('.local')) {
-              const loopCand = Object.assign({}, candJson, {
-                candidate: candJson.candidate.replace(/[a-f0-9-]+\.local/, '127.0.0.1')
-              });
-              this.signaling.send(`cinesync/v2/${this.roomId}/host/${this.clientId}`, {
-                type: 'CANDIDATE',
-                clientId: this.clientId,
-                candidate: loopCand
-              });
-            }
-          } else if (!event.candidate) {
-            console.log('[SyncEngine Client] ICE gathering complete');
-          }
+          this.emitIceCandidate(
+            `cinesync/v2/${this.roomId}/host/${this.clientId}`,
+            { clientId: this.clientId },
+            event,
+            '[SyncEngine Client]'
+          );
         };
 
         pc.onicecandidateerror = (event) => {
           console.warn('[SyncEngine Client] ICE candidate error:', event.url, event.errorCode, event.errorText);
         };
 
-        pc.oniceconnectionstatechange = () => {
-          console.log('[SyncEngine Client] iceConnectionState:', pc.iceConnectionState);
-        };
+        return pc;
+      };
 
-        // 3. Listen for signals from Host
+      try {
+        const localResolved = await resolveIceServers();
+        this.iceServers = localResolved.allServers;
+        this.clientPendingCandidates = [];
+
+        this.signaling = new MqttSignaling(this.clientId);
+        await this.signaling.connect();
+
+        // 1. Subscribe to client-specific channel
+        const clientTopic = `cinesync/v2/${this.roomId}/client/${this.clientId}`;
+        await this.signaling.subscribe(clientTopic);
+
+        // 2. Listen for signals from Host
         this.signaling.onMessage(async (topic, data) => {
           if (!data || !data.type) return;
 
           switch (data.type) {
             case 'OFFER': {
               console.log('[SyncEngine Client] Received SDP Offer from Host');
+              if (this.clientPc && this.clientPc.remoteDescription) {
+                console.log('[SyncEngine Client] Ignoring duplicate SDP Offer.');
+                return;
+              }
               hasReceivedOffer = true;
               if (joinRetryInterval) {
                 clearInterval(joinRetryInterval);
                 joinRetryInterval = null;
               }
 
+              // Merge any TURN relays provided by the Host with our local ICE config
+              const hostRelays = Array.isArray(data.iceServers) ? data.iceServers : [];
+              const mergedIce = [...hostRelays, ...this.iceServers];
+              const pc = createClientPc(mergedIce);
+
               try {
                 await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
 
-                // Process early buffered candidates
                 if (this.clientPendingCandidates.length > 0) {
                   console.log(`[SyncEngine Client] Processing ${this.clientPendingCandidates.length} buffered candidates from Host`);
                   for (const cand of this.clientPendingCandidates) {
-                    try {
-                      const candObj = typeof cand === 'string' ? JSON.parse(cand) : cand;
-                      await pc.addIceCandidate(new RTCIceCandidate(candObj));
-                      console.log('[SyncEngine Client] Added buffered candidate from Host');
-                    } catch (ce) {
-                      console.warn('[SyncEngine Client] Failed to add buffered candidate from Host:', ce);
-                    }
+                    await this.addCandidateSafe(pc, cand, '[SyncEngine Client]');
                   }
                   this.clientPendingCandidates = [];
                 }
 
-                // Create and send SDP Answer
                 const answer = await pc.createAnswer();
                 await pc.setLocalDescription(answer);
 
@@ -875,27 +985,9 @@ export class SyncEngine {
             }
 
             case 'CANDIDATE': {
-              if (!data.candidate) return;
-              console.log('[SyncEngine Client] Received ICE candidate from Host:', data.candidate.candidate || data.candidate);
-              if (pc.remoteDescription && pc.remoteDescription.type) {
-                try {
-                  const candObj = typeof data.candidate === 'string' ? JSON.parse(data.candidate) : data.candidate;
-                  await pc.addIceCandidate(new RTCIceCandidate(candObj));
-                  console.log('[SyncEngine Client] Successfully added ICE candidate from Host');
-
-                  // If candidate contains .local mDNS, also try 127.0.0.1 for same-PC loopback
-                  if (candObj.candidate && candObj.candidate.includes('.local')) {
-                    try {
-                      const loopCand = Object.assign({}, candObj, {
-                        candidate: candObj.candidate.replace(/[a-f0-9-]+\.local/, '127.0.0.1')
-                      });
-                      await pc.addIceCandidate(new RTCIceCandidate(loopCand));
-                      console.log('[SyncEngine Client] Added 127.0.0.1 loopback candidate from Host');
-                    } catch (le) {}
-                  }
-                } catch (e) {
-                  console.warn('[SyncEngine Client] addIceCandidate error:', e);
-                }
+              if (!data.candidate || (typeof data.candidate === 'object' && !data.candidate.candidate)) return;
+              if (this.clientPc && this.clientPc.remoteDescription && this.clientPc.remoteDescription.type) {
+                await this.addCandidateSafe(this.clientPc, data.candidate, '[SyncEngine Client]');
               } else {
                 console.log('[SyncEngine Client] Buffering ICE candidate from Host (no remoteDescription yet)');
                 this.clientPendingCandidates.push(data.candidate);
@@ -905,7 +997,7 @@ export class SyncEngine {
           }
         });
 
-        // 4. Send JOIN signal to Host with retry only until first offer received
+        // 3. Send JOIN signal to Host with retry until first offer received
         const sendJoin = () => {
           if (isResolved || hasReceivedOffer) return;
           console.log(`[SyncEngine Client] Sending JOIN signal to Host (room: ${this.roomId})...`);
@@ -920,21 +1012,16 @@ export class SyncEngine {
         sendJoin();
         joinRetryInterval = setInterval(sendJoin, 3000);
 
-        // 5. Connection Timeout Safeguard (only if no offer or connection at all after 15s)
+        // 4. Connection Timeout Safeguard
         timeoutTimer = setTimeout(() => {
-          cleanup();
-          if (!isResolved) {
-            isResolved = true;
-            const errMsg = `Connection to host "${this.roomId}" timed out. Make sure the Host tab is open and has started the party!`;
-            this.onStatusChange('error', { error: { message: errMsg } });
-            reject(new Error(errMsg));
-          }
-        }, 15000);
+          const errMsg = hasReceivedOffer
+            ? `P2P media connection to "${this.roomId}" timed out. Strict NAT or browser loopback blocking may require a TURN relay in Settings.`
+            : `Connection to host "${this.roomId}" timed out. Make sure the Host tab is open and has started the party!`;
+          failConnection(errMsg, hasReceivedOffer ? 'ICE_FAILED' : 'TIMEOUT');
+        }, 25000);
 
       } catch (err) {
-        cleanup();
-        this.onStatusChange('error', { error: err });
-        reject(err);
+        failConnection(err.message || 'Connection failed', 'INIT_ERROR');
       }
     });
   }

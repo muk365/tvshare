@@ -191,10 +191,15 @@
               <div class="loading-spinner"></div>
               <div id="loadingTitle" class="loading-title">Connecting to Host...</div>
               <div id="loadingSub" class="loading-sub">Connecting to Watch Party (<span id="loadingRoomCode"></span>)</div>
-              <button id="retryConnectBtn" type="button" class="btn btn-secondary" style="display:none; margin-top: 1rem; font-size: 0.85rem;">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
-                <span>Retry Connection</span>
-              </button>
+              <div style="display: flex; gap: 0.65rem; flex-wrap: wrap; justify-content: center; margin-top: 1rem;">
+                <button id="retryConnectBtn" type="button" class="btn btn-secondary" style="display:none; font-size: 0.85rem;">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
+                  <span>Retry Connection</span>
+                </button>
+                <button id="openTurnFromErrorBtn" type="button" class="btn btn-primary" style="display:none; font-size: 0.85rem;">
+                  <span>Configure TURN Relay</span>
+                </button>
+              </div>
             </div>
 
             <!-- Tap to Play Overlay (Unblocks Autoplay on Browsers) -->
@@ -437,6 +442,14 @@
                   <span class="badge" style="background: rgba(16,185,129,0.15); color: #34d399;">Active</span>
                 </div>
 
+                <div class="setting-row">
+                  <div class="setting-label-block">
+                    <span class="setting-title">TURN Relay (Strict NAT / Cross-Browser)</span>
+                    <span class="setting-desc" id="turnStatusSummary">Needed for Chrome ↔ Firefox on same PC or strict 4G/routers</span>
+                  </div>
+                  <button id="openTurnSettingsBtn" type="button" class="btn btn-secondary" style="padding: 0.45rem 0.75rem; font-size: 0.8rem;">Configure</button>
+                </div>
+
                 <div class="setting-row" style="margin-top: 1.5rem;">
                   <button id="drawerShareBtn" class="btn btn-glow-cyan" style="width: 100%;" onclick="window.cinesyncApp.openShareModal()">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
@@ -480,6 +493,50 @@
 
       <div style="margin-top: 1rem; text-align: center; font-size: 0.8rem; color: var(--text-muted);">
         Room Code: <strong id="shareRoomCode" style="color: var(--cyan); font-family: var(--font-mono);">---</strong>
+      </div>
+    </div>
+  </div>
+
+  <!-- =================================================================== -->
+  <!-- TURN RELAY CONFIGURATION MODAL                                      -->
+  <!-- =================================================================== -->
+  <div id="turnModal" class="modal-backdrop">
+    <div class="modal-box" style="max-width: 480px;">
+      <button id="closeTurnModalBtn" class="modal-close-btn" title="Close">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+
+      <h3 class="modal-title">TURN Relay Configuration</h3>
+      <p class="modal-desc" style="font-size: 0.85rem;">Optional free relay for Chrome ↔ Firefox on the same PC, Livebox/Freebox LANs, or strict 4G networks. Host relays are automatically shared with viewers.</p>
+
+      <div class="form-group">
+        <label class="form-label" for="turnApiUrlInput">Metered.ca Credentials URL (Recommended — 20–50GB free)</label>
+        <input type="text" id="turnApiUrlInput" class="form-input" placeholder="https://yourapp.metered.live/api/v1/turn/credentials?apiKey=..." style="font-size: 0.82rem;">
+      </div>
+
+      <div style="text-align:center; font-size: 0.75rem; color: var(--text-muted); margin: 0.5rem 0;">— OR Manual TURN Server (e.g. ExpressTURN) —</div>
+
+      <div class="form-group">
+        <label class="form-label" for="turnManualUrlInput">TURN Server URL(s) (comma separated)</label>
+        <input type="text" id="turnManualUrlInput" class="form-input" placeholder="turn:free.expressturn.com:3478, turn:free.expressturn.com:443?transport=tcp" style="font-size: 0.82rem;">
+      </div>
+
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.65rem;">
+        <div class="form-group">
+          <label class="form-label" for="turnManualUserInput">Username</label>
+          <input type="text" id="turnManualUserInput" class="form-input" placeholder="Username" style="font-size: 0.82rem;">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="turnManualCredInput">Credential / Password</label>
+          <input type="password" id="turnManualCredInput" class="form-input" placeholder="Password" style="font-size: 0.82rem;">
+        </div>
+      </div>
+
+      <div id="turnProbeResult" style="font-size: 0.8rem; min-height: 1.25rem; margin-bottom: 0.75rem; color: var(--text-muted);"></div>
+
+      <div style="display: flex; gap: 0.65rem;">
+        <button id="clearTurnBtn" type="button" class="btn btn-secondary">Clear</button>
+        <button id="saveTestTurnBtn" type="button" class="btn btn-primary" style="flex: 1;">Save &amp; Test Relay</button>
       </div>
     </div>
   </div>

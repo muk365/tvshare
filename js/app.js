@@ -6,7 +6,7 @@
 import { AudioEngine } from './audio.js';
 import { ReactionEngine } from './reactions.js';
 import { UIManager } from './ui.js';
-import { SyncEngine } from './webrtc.js';
+import { SyncEngine, resolveIceServers, testTurnServers } from './webrtc.js';
 import { SubtitleEngine } from './subtitles.js';
 
 class App {
@@ -124,7 +124,21 @@ class App {
       shareRoomCode: document.getElementById('shareRoomCode'),
       shareRoomLink: document.getElementById('shareRoomLink'),
       copyLinkBtn: document.getElementById('copyLinkBtn'),
-      qrContainer: document.getElementById('qrContainer')
+      qrContainer: document.getElementById('qrContainer'),
+
+      // TURN Relay Modal & Buttons
+      openTurnFromErrorBtn: document.getElementById('openTurnFromErrorBtn'),
+      openTurnSettingsBtn: document.getElementById('openTurnSettingsBtn'),
+      turnStatusSummary: document.getElementById('turnStatusSummary'),
+      turnModal: document.getElementById('turnModal'),
+      closeTurnModalBtn: document.getElementById('closeTurnModalBtn'),
+      turnApiUrlInput: document.getElementById('turnApiUrlInput'),
+      turnManualUrlInput: document.getElementById('turnManualUrlInput'),
+      turnManualUserInput: document.getElementById('turnManualUserInput'),
+      turnManualCredInput: document.getElementById('turnManualCredInput'),
+      turnProbeResult: document.getElementById('turnProbeResult'),
+      clearTurnBtn: document.getElementById('clearTurnBtn'),
+      saveTestTurnBtn: document.getElementById('saveTestTurnBtn')
     };
 
     this.init();
@@ -142,6 +156,7 @@ class App {
     this.setupSubtitles();
     this.setupReactionCanvas();
     this.setupVolume();
+    this.setupTurnModal();
   }
 
   /**
@@ -283,8 +298,19 @@ class App {
 
     if (this.dom.retryConnectBtn) {
       this.dom.retryConnectBtn.addEventListener('click', () => {
-        this.handleStartJoin();
+        if (this.syncEngine) {
+          try { this.syncEngine.destroy(); } catch (e) {}
+          this.syncEngine = null;
+        }
+        this.handleStartJoin(this.currentRoomId);
       });
+    }
+
+    if (this.dom.openTurnFromErrorBtn) {
+      this.dom.openTurnFromErrorBtn.addEventListener('click', () => this.openTurnModal());
+    }
+    if (this.dom.openTurnSettingsBtn) {
+      this.dom.openTurnSettingsBtn.addEventListener('click', () => this.openTurnModal());
     }
 
     // Autohide Controls on Idle
@@ -799,13 +825,14 @@ class App {
       this.dom.loadingSub.innerText = `Connecting to room: ${targetRoomId}`;
       if (this.dom.loadingRoomCode) this.dom.loadingRoomCode.innerText = targetRoomId;
       if (this.dom.retryConnectBtn) this.dom.retryConnectBtn.style.display = 'none';
+      if (this.dom.openTurnFromErrorBtn) this.dom.openTurnFromErrorBtn.style.display = 'none';
     }
 
     // Connection timeout reminder if host has not started yet
     const connectTimer = setTimeout(() => {
       if (this.dom.playerLoadingState && this.dom.playerLoadingState.style.display !== 'none') {
         this.dom.loadingTitle.innerText = 'Connecting is taking a moment...';
-        this.dom.loadingSub.innerText = 'Make sure the Host is online and has started the Watch Party!';
+        this.dom.loadingSub.innerText = 'Waiting for P2P video handshake. Make sure the Host is active.';
         if (this.dom.retryConnectBtn) this.dom.retryConnectBtn.style.display = 'inline-flex';
         if (this.syncEngine) this.syncEngine.requestStreamFromHost();
       }
@@ -817,26 +844,33 @@ class App {
         userName: clientName,
         roomId: targetRoomId,
         onStreamReceived: (remoteStream) => {
-          clearTimeout(connectTimer);
-          if (this.dom.playerLoadingState) {
-            this.dom.playerLoadingState.style.display = 'none';
+          // Only attach srcObject once so Firefox doesn't abort play() when the 2nd track arrives!
+          if (this.dom.videoElement.srcObject !== remoteStream) {
+            this.dom.videoElement.srcObject = remoteStream;
+            this.dom.videoElement.volume = this.localVolume;
           }
 
-          this.dom.videoElement.srcObject = remoteStream;
-          this.dom.videoElement.volume = this.localVolume;
+          if (this.dom.loadingTitle && this.dom.playerLoadingState && this.dom.playerLoadingState.style.display !== 'none') {
+            this.dom.loadingTitle.innerText = 'Handshaking video stream...';
+          }
 
-          const playPromise = this.dom.videoElement.play();
-          if (playPromise) {
-            playPromise.catch((e) => {
-              console.warn('[Viewer Autoplay blocked - unmuting requires gesture]', e);
-              // Mute to allow video to start playing immediately
-              this.dom.videoElement.muted = true;
-              this.dom.videoElement.play().catch(() => {});
-              // Show Tap to Play so user can click once to get audio
-              if (this.dom.tapToPlayOverlay) {
-                this.dom.tapToPlayOverlay.style.display = 'flex';
-              }
-            });
+          const attemptPlay = () => {
+            const playPromise = this.dom.videoElement.play();
+            if (playPromise) {
+              playPromise.catch((e) => {
+                if (e.name === 'AbortError') return; // Ignore benign track-update interruption
+                console.warn('[Viewer Autoplay blocked - unmuting requires gesture]', e);
+                this.dom.videoElement.muted = true;
+                this.dom.videoElement.play().catch(() => {});
+                if (this.dom.tapToPlayOverlay) {
+                  this.dom.tapToPlayOverlay.style.display = 'flex';
+                }
+              });
+            }
+          };
+
+          if (this.dom.videoElement.paused) {
+            attemptPlay();
           }
 
           this.uiManager.startAmbientBacklight(this.dom.videoElement);
@@ -900,14 +934,24 @@ class App {
         },
         onStatusChange: (status, info) => {
           if (status === 'connected') {
+            clearTimeout(connectTimer);
             this.currentRoomId = targetRoomId;
-            if (this.dom.loadingTitle) this.dom.loadingTitle.innerText = 'Connected! Receiving video stream...';
+            if (this.dom.playerLoadingState) {
+              this.dom.playerLoadingState.style.display = 'none';
+            }
+            if (this.dom.videoElement && this.dom.videoElement.paused) {
+              this.dom.videoElement.play().catch(() => {});
+            }
             this.uiManager.showToast('Connected to Watch Party!', 'success');
           } else if (status === 'error') {
             clearTimeout(connectTimer);
+            if (this.dom.playerLoadingState) this.dom.playerLoadingState.style.display = 'flex';
             if (this.dom.loadingTitle) this.dom.loadingTitle.innerText = 'Connection Failed';
             if (this.dom.loadingSub) this.dom.loadingSub.innerText = `${info.error.message || info.error}`;
             if (this.dom.retryConnectBtn) this.dom.retryConnectBtn.style.display = 'inline-flex';
+            if (this.dom.openTurnFromErrorBtn && info && info.code === 'ICE_FAILED') {
+              this.dom.openTurnFromErrorBtn.style.display = 'inline-flex';
+            }
             this.uiManager.showToast(`Connection error: ${info.error.message || info.error}`, 'error');
           } else if (status === 'notice') {
             this.uiManager.showToast(info.message, 'warning');
@@ -1314,6 +1358,97 @@ class App {
         e.preventDefault();
         this.dom.sideDrawer.classList.toggle('collapsed');
         break;
+    }
+  }
+
+  setupTurnModal() {
+    this.refreshTurnSummary();
+    const {
+      turnModal, closeTurnModalBtn, clearTurnBtn, saveTestTurnBtn,
+      turnApiUrlInput, turnManualUrlInput, turnManualUserInput, turnManualCredInput, turnProbeResult
+    } = this.dom;
+    if (!turnModal) return;
+
+    closeTurnModalBtn.addEventListener('click', () => turnModal.classList.remove('active'));
+    turnModal.addEventListener('click', (e) => {
+      if (e.target === turnModal) turnModal.classList.remove('active');
+    });
+
+    clearTurnBtn.addEventListener('click', () => {
+      localStorage.removeItem('cinesync_turn_api_url');
+      localStorage.removeItem('cinesync_turn_urls');
+      localStorage.removeItem('cinesync_turn_user');
+      localStorage.removeItem('cinesync_turn_cred');
+      turnApiUrlInput.value = '';
+      turnManualUrlInput.value = '';
+      turnManualUserInput.value = '';
+      turnManualCredInput.value = '';
+      turnProbeResult.innerText = 'TURN settings cleared.';
+      turnProbeResult.style.color = 'var(--text-muted)';
+      this.refreshTurnSummary();
+      this.uiManager.showToast('TURN relay settings cleared.', 'info');
+    });
+
+    saveTestTurnBtn.addEventListener('click', async () => {
+      localStorage.setItem('cinesync_turn_api_url', turnApiUrlInput.value.trim());
+      localStorage.setItem('cinesync_turn_urls', turnManualUrlInput.value.trim());
+      localStorage.setItem('cinesync_turn_user', turnManualUserInput.value.trim());
+      localStorage.setItem('cinesync_turn_cred', turnManualCredInput.value.trim());
+
+      turnProbeResult.innerText = 'Testing TURN relay allocation...';
+      turnProbeResult.style.color = 'var(--cyan)';
+      saveTestTurnBtn.disabled = true;
+
+      const resolved = await resolveIceServers();
+      if (this.syncEngine && this.isHost) {
+        this.syncEngine.iceServers = resolved.allServers;
+        this.syncEngine.customTurnServers = resolved.customTurnServers;
+      }
+
+      if (resolved.customTurnServers.length === 0) {
+        turnProbeResult.innerText = 'No custom TURN relay configured (STUN only).';
+        turnProbeResult.style.color = 'var(--text-muted)';
+        saveTestTurnBtn.disabled = false;
+        this.refreshTurnSummary();
+        return;
+      }
+
+      const probe = await testTurnServers(resolved.customTurnServers);
+      saveTestTurnBtn.disabled = false;
+      this.refreshTurnSummary();
+
+      if (probe.hasRelay) {
+        turnProbeResult.innerText = '✅ TURN relay verified! Relay candidates allocated cleanly.';
+        turnProbeResult.style.color = '#34d399';
+        this.uiManager.showToast('TURN relay verified and saved!', 'success');
+      } else {
+        const errDetails = probe.errors.length > 0 ? ` (${probe.errors[0]})` : '';
+        turnProbeResult.innerText = `❌ Could not allocate relay candidate${errDetails}. Check URL/credentials.`;
+        turnProbeResult.style.color = '#fb7185';
+      }
+    });
+  }
+
+  openTurnModal() {
+    if (!this.dom.turnModal) return;
+    this.dom.turnApiUrlInput.value = localStorage.getItem('cinesync_turn_api_url') || '';
+    this.dom.turnManualUrlInput.value = localStorage.getItem('cinesync_turn_urls') || '';
+    this.dom.turnManualUserInput.value = localStorage.getItem('cinesync_turn_user') || '';
+    this.dom.turnManualCredInput.value = localStorage.getItem('cinesync_turn_cred') || '';
+    this.dom.turnProbeResult.innerText = '';
+    this.dom.turnModal.classList.add('active');
+  }
+
+  refreshTurnSummary() {
+    if (!this.dom.turnStatusSummary) return;
+    const hasApi = Boolean((localStorage.getItem('cinesync_turn_api_url') || '').trim());
+    const hasManual = Boolean((localStorage.getItem('cinesync_turn_urls') || '').trim());
+    if (hasApi || hasManual) {
+      this.dom.turnStatusSummary.innerText = '✅ Custom TURN relay active (shared automatically with viewers)';
+      this.dom.turnStatusSummary.style.color = '#34d399';
+    } else {
+      this.dom.turnStatusSummary.innerText = 'Optional free relay for Chrome ↔ Firefox on same PC or strict 4G/routers';
+      this.dom.turnStatusSummary.style.color = '';
     }
   }
 
